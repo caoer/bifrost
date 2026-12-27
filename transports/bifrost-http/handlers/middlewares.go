@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/fasthttp/router"
 	"github.com/google/uuid"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -1076,8 +1077,53 @@ func (m *AuthMiddleware) tryTempTokenOrUnauthorized(ctx *fasthttp.RequestCtx, ne
 // gating inference on dashboard credentials would reject virtual-key callers, since a VK
 // is not an admin/session credential. Admin-password auth therefore stays exclusive to
 // dashboard/API routes (APIMiddleware) and is never required for inference.
+// hasSuspiciousRawPath reports whether the un-normalized request path contains
+// percent-encoded separators/dots (%2f, %5c, %2e), literal backslashes, or dot-dot
+// traversal segments (".."). Because fasthttp's URI.Path() decodes %2F and collapses
+// dot-segments while fasthttp/router routes against raw path segments, any request
+// carrying these sequences must never match an auth-skip whitelist.
+func hasSuspiciousRawPath(ctx *fasthttp.RequestCtx) bool {
+	rawPath := string(ctx.Request.URI().PathOriginal())
+	if rawPath == "" {
+		rawURI := string(ctx.Request.RequestURI())
+		if idx := strings.IndexByte(rawURI, '?'); idx >= 0 {
+			rawPath = rawURI[:idx]
+		} else {
+			rawPath = rawURI
+		}
+	}
+	lower := strings.ToLower(rawPath)
+	return strings.Contains(lower, "%2f") ||
+		strings.Contains(lower, "%5c") ||
+		strings.Contains(lower, "%2e") ||
+		strings.Contains(lower, "..") ||
+		strings.Contains(lower, "\\")
+}
+
+// matchedRouteTemplate returns the route pattern saved by fasthttp/router
+// (SaveMatchedRoutePath=true), checking both the router's raw key and the stable
+// BifrostContextKeyHTTPRoute copied by PrepareCommonMiddlewares.
+func matchedRouteTemplate(ctx *fasthttp.RequestCtx) string {
+	if route, ok := ctx.UserValue(router.MatchedRoutePathParam).(string); ok && route != "" {
+		return route
+	}
+	if route, ok := ctx.UserValue(string(schemas.BifrostContextKeyHTTPRoute)).(string); ok && route != "" {
+		return route
+	}
+	return ""
+}
+
+// isAuthenticatedLocalAdmin returns true only when the request passed explicit local
+// admin authentication and was NOT let through via an auth bypass (disabled auth or
+// a whitelisted route).
+func isAuthenticatedLocalAdmin(ctx *fasthttp.RequestCtx) bool {
+	authenticated, _ := ctx.UserValue(schemas.IsLocalAdminContextKey).(bool)
+	bypassed, _ := ctx.UserValue(schemas.BifrostContextKeyAuthBypassed).(bool)
+	return authenticated && !bypassed
+}
+
 func (m *AuthMiddleware) InferenceMiddleware() schemas.BifrostHTTPMiddleware {
-	return m.middleware(func(authConfig *configstore.AuthConfig, url string) bool {
+	return m.middleware(func(authConfig *configstore.AuthConfig, ctx *fasthttp.RequestCtx, url string) bool {
 		return true
 	}, true)
 }
@@ -1106,7 +1152,6 @@ func (m *AuthMiddleware) APIMiddleware() schemas.BifrostHTTPMiddleware {
 		"/api/scim/oauth/callback",
 		"/api/scim/oauth/refresh",
 		"/api/scim/oauth/logout",
-		"/health",
 		"/api/version",
 	}
 	whitelistedPrefixes := []string{
@@ -1117,10 +1162,6 @@ func (m *AuthMiddleware) APIMiddleware() schemas.BifrostHTTPMiddleware {
 		// it would whitelist /api/oauth/per-user/* (auth-via-temp-token) and
 		// /api/oauth/config/* (admin-only) and bypass the temp-token fallback
 		// in tryTempTokenOrUnauthorized.
-		// Trailing slash is required: the dev routes live under "/api/dev/pprof".
-		// A bare "/api/dev" prefix also matches "/api/devices" (and any other
-		// "/api/dev*" route), which would silently bypass auth on those routes.
-		"/api/dev/",
 		// Skills serving endpoints are public — marketplace URLs cannot carry
 		// credentials securely. Management endpoints under /api/skills (without
 		// /serve/) remain authenticated.
@@ -1131,18 +1172,36 @@ func (m *AuthMiddleware) APIMiddleware() schemas.BifrostHTTPMiddleware {
 		// behind discoveryEnabled() and serves 404 when OAuth mode is off.
 		"/.well-known/",
 	}
-	return m.middleware(func(authConfig *configstore.AuthConfig, url string) bool {
-		if slices.Contains(systemWhitelistedRoutes, url) ||
+	return m.middleware(func(authConfig *configstore.AuthConfig, ctx *fasthttp.RequestCtx, url string) bool {
+		// Never skip auth on any raw path carrying encoded separators/dots or traversal.
+		if hasSuspiciousRawPath(ctx) {
+			return false
+		}
+		// Prefer the router's matched route template so a parameterized route like
+		// /api/plugins/{name} or /api/providers/{provider} can never masquerade as
+		// a whitelisted path via path normalization.
+		matchPath := url
+		if routeTemplate := matchedRouteTemplate(ctx); routeTemplate != "" {
+			if routeTemplate == "/{filepath:*}" {
+				// UI catch-all only serves non-API pages/assets (/login, /favicon.ico, /assets/*).
+				if strings.HasPrefix(url, "/api/") {
+					return false
+				}
+			} else {
+				matchPath = routeTemplate
+			}
+		}
+		if slices.Contains(systemWhitelistedRoutes, matchPath) ||
 			slices.IndexFunc(whitelistedPrefixes, func(prefix string) bool {
-				return strings.HasPrefix(url, prefix)
+				return strings.HasPrefix(matchPath, prefix)
 			}) != -1 {
 			return true
 		}
 		// Check user-configured whitelisted routes
 		if configuredRoutes := m.whitelistedRoutes.Load(); configuredRoutes != nil {
-			if slices.Contains(*configuredRoutes, url) || slices.IndexFunc(*configuredRoutes, func(route string) bool {
+			if slices.Contains(*configuredRoutes, matchPath) || slices.IndexFunc(*configuredRoutes, func(route string) bool {
 				if before, ok := strings.CutSuffix(route, "*"); ok {
-					return strings.HasPrefix(url, before)
+					return strings.HasPrefix(matchPath, before)
 				}
 				return false
 			}) != -1 {
@@ -1154,7 +1213,7 @@ func (m *AuthMiddleware) APIMiddleware() schemas.BifrostHTTPMiddleware {
 }
 
 // middleware is the core authentication middleware that checks if the request should be authenticated or not.
-func (m *AuthMiddleware) middleware(shouldSkip func(*configstore.AuthConfig, string) bool, allowVirtualKeyAuth bool) schemas.BifrostHTTPMiddleware {
+func (m *AuthMiddleware) middleware(shouldSkip func(*configstore.AuthConfig, *fasthttp.RequestCtx, string) bool, allowVirtualKeyAuth bool) schemas.BifrostHTTPMiddleware {
 	return func(next fasthttp.RequestHandler) fasthttp.RequestHandler {
 		return func(ctx *fasthttp.RequestCtx) {
 			// We will first check if its API key auth
@@ -1180,14 +1239,14 @@ func (m *AuthMiddleware) middleware(shouldSkip func(*configstore.AuthConfig, str
 				next(ctx)
 				return
 			}
-			// Match the whitelist against the path only
+			// Match the whitelist against the route template / safe path only.
+			// shouldSkip never grants admin privilege (IsLocalAdminContextKey stays unset).
 			url := string(ctx.Path())
-			// We skip authorization for the login route
-			if shouldSkip(authConfig, url) {
+			if !hasSuspiciousRawPath(ctx) && shouldSkip(authConfig, ctx, url) {
 				next(ctx)
 				return
 			}
-			if isRealtimeTransportEndpoint(url) {
+			if !hasSuspiciousRawPath(ctx) && isRealtimeTransportEndpoint(url) {
 				next(ctx)
 				return
 			}
@@ -1294,6 +1353,7 @@ func (m *AuthMiddleware) middleware(shouldSkip func(*configstore.AuthConfig, str
 					SendError(ctx, fasthttp.StatusUnauthorized, "Unauthorized")
 					return
 				}
+				ctx.SetUserValue(schemas.IsLocalAdminContextKey, true)
 				// Continue with the next handler
 				next(ctx)
 				return

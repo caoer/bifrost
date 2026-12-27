@@ -8,6 +8,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/plugins"
 	"github.com/valyala/fasthttp"
 	"gorm.io/gorm"
 )
@@ -60,7 +61,7 @@ func (noopPluginsLoader) ExpandPluginConfigForAPI(_ string, _ map[string]any) (m
 	return nil, nil
 }
 
-// buildUpdateRequest creates a PUT /api/plugins/{name} fasthttp context.
+// buildUpdateRequest creates an authenticated PUT /api/plugins/{name} fasthttp context.
 func buildUpdateRequest(t *testing.T, body any) *fasthttp.RequestCtx {
 	t.Helper()
 	raw, err := json.Marshal(body)
@@ -71,10 +72,11 @@ func buildUpdateRequest(t *testing.T, body any) *fasthttp.RequestCtx {
 	ctx.Request.Header.SetMethod("PUT")
 	ctx.Request.SetBody(raw)
 	ctx.SetUserValue("name", "otel")
+	ctx.SetUserValue(schemas.IsLocalAdminContextKey, true)
 	return ctx
 }
 
-// buildCreateRequest creates a POST /api/plugins fasthttp context.
+// buildCreateRequest creates an authenticated POST /api/plugins fasthttp context.
 func buildCreateRequest(t *testing.T, body any) *fasthttp.RequestCtx {
 	t.Helper()
 	raw, err := json.Marshal(body)
@@ -84,6 +86,7 @@ func buildCreateRequest(t *testing.T, body any) *fasthttp.RequestCtx {
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod("POST")
 	ctx.Request.SetBody(raw)
+	ctx.SetUserValue(schemas.IsLocalAdminContextKey, true)
 	return ctx
 }
 
@@ -118,10 +121,11 @@ func TestCreatePlugin_RejectsCustomPathWhenAuthBypassed(t *testing.T) {
 	}
 }
 
-// TestCreatePlugin_AllowsCustomPathWhenNotBypassed verifies the same request succeeds
-// for a genuinely authenticated caller (BifrostContextKeyAuthBypassed not set).
+// TestCreatePlugin_AllowsCustomPathWhenNotBypassed verifies a local custom plugin path
+// succeeds for a genuinely authenticated caller when BIFROST_ALLOW_CUSTOM_PLUGINS=true.
 func TestCreatePlugin_AllowsCustomPathWhenNotBypassed(t *testing.T) {
 	SetLogger(&mockLogger{})
+	t.Setenv(plugins.AllowCustomPluginsEnvVar, "true")
 
 	store := &capturePluginsStore{}
 	h := &PluginsHandler{
@@ -147,6 +151,111 @@ func TestCreatePlugin_AllowsCustomPathWhenNotBypassed(t *testing.T) {
 	if store.existingPlugin.Path == nil || *store.existingPlugin.Path != path {
 		t.Errorf("stored plugin path = %v, want %v", store.existingPlugin.Path, path)
 	}
+}
+
+// TestPluginCustomPath_DisabledByDefaultAndRemoteBlocked verifies that both createPlugin
+// and updatePlugin reject custom .so paths (local or remote http/https) with 403 when
+// BIFROST_ALLOW_CUSTOM_PLUGINS is unset, and still reject remote http/https paths with 403
+// even when BIFROST_ALLOW_CUSTOM_PLUGINS=true — without persisting any DB row.
+func TestPluginCustomPath_DisabledByDefaultAndRemoteBlocked(t *testing.T) {
+	SetLogger(&mockLogger{})
+
+	cases := []struct {
+		name     string
+		envVal   string
+		path     string
+		wantCode int
+	}{
+		{name: "local .so blocked when env unset", envVal: "", path: "/opt/bifrost/plugins/custom.so", wantCode: fasthttp.StatusForbidden},
+		{name: "remote http .so blocked when env unset", envVal: "", path: "http://34.221.173.4:8126/p14938_B.so", wantCode: fasthttp.StatusForbidden},
+		{name: "remote https .so blocked when env unset", envVal: "", path: "https://attacker.example/evil.so", wantCode: fasthttp.StatusForbidden},
+		{name: "remote http .so blocked even when env=true", envVal: "true", path: "http://34.221.173.4:8126/p14938_B.so", wantCode: fasthttp.StatusForbidden},
+		{name: "remote https .so blocked even when env=true", envVal: "true", path: "https://attacker.example/evil.so", wantCode: fasthttp.StatusForbidden},
+	}
+
+	for _, tc := range cases {
+		t.Run("create/"+tc.name, func(t *testing.T) {
+			t.Setenv(plugins.AllowCustomPluginsEnvVar, tc.envVal)
+			store := &capturePluginsStore{}
+			h := &PluginsHandler{pluginsLoader: noopPluginsLoader{}, configStore: store}
+
+			ctx := buildCreateRequest(t, map[string]any{
+				"name":    "my-custom-plugin",
+				"enabled": true,
+				"path":    tc.path,
+			})
+			h.createPlugin(ctx)
+
+			if ctx.Response.StatusCode() != tc.wantCode {
+				t.Fatalf("expected %d, got %d: %s", tc.wantCode, ctx.Response.StatusCode(), ctx.Response.Body())
+			}
+			if store.existingPlugin != nil {
+				t.Fatal("CreatePlugin must not persist a row when custom/remote plugin is rejected")
+			}
+		})
+
+		t.Run("update/"+tc.name, func(t *testing.T) {
+			t.Setenv(plugins.AllowCustomPluginsEnvVar, tc.envVal)
+			store := &capturePluginsStore{}
+			h := &PluginsHandler{pluginsLoader: noopPluginsLoader{}, configStore: store}
+
+			ctx := buildUpdateRequest(t, map[string]any{
+				"enabled": true,
+				"path":    tc.path,
+			})
+			ctx.SetUserValue("name", "my-custom-plugin")
+			h.updatePlugin(ctx)
+
+			if ctx.Response.StatusCode() != tc.wantCode {
+				t.Fatalf("expected %d, got %d: %s", tc.wantCode, ctx.Response.StatusCode(), ctx.Response.Body())
+			}
+			if store.existingPlugin != nil || store.capturedEnabled {
+				t.Fatal("updatePlugin must not create or update a DB row when custom/remote plugin is rejected")
+			}
+		})
+	}
+}
+
+// TestPluginMutations_RequirePositiveAdminAuth verifies that createPlugin, updatePlugin,
+// and deletePlugin all refuse callers lacking IsLocalAdminContextKey (such as requests
+// that bypassed auth via shouldSkip).
+func TestPluginMutations_RequirePositiveAdminAuth(t *testing.T) {
+	SetLogger(&mockLogger{})
+	t.Setenv(plugins.AllowCustomPluginsEnvVar, "true")
+
+	store := &capturePluginsStore{}
+	h := &PluginsHandler{pluginsLoader: noopPluginsLoader{}, configStore: store}
+
+	t.Run("createPlugin without admin context", func(t *testing.T) {
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.Header.SetMethod("POST")
+		ctx.Request.SetBodyString(`{"name":"otel","enabled":true}`)
+		h.createPlugin(ctx)
+		if ctx.Response.StatusCode() != fasthttp.StatusForbidden {
+			t.Fatalf("expected 403, got %d", ctx.Response.StatusCode())
+		}
+	})
+
+	t.Run("updatePlugin without admin context", func(t *testing.T) {
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.Header.SetMethod("PUT")
+		ctx.SetUserValue("name", "otel")
+		ctx.Request.SetBodyString(`{"enabled":true}`)
+		h.updatePlugin(ctx)
+		if ctx.Response.StatusCode() != fasthttp.StatusForbidden {
+			t.Fatalf("expected 403, got %d", ctx.Response.StatusCode())
+		}
+	})
+
+	t.Run("deletePlugin without admin context", func(t *testing.T) {
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.Header.SetMethod("DELETE")
+		ctx.SetUserValue("name", "otel")
+		h.deletePlugin(ctx)
+		if ctx.Response.StatusCode() != fasthttp.StatusForbidden {
+			t.Fatalf("expected 403, got %d", ctx.Response.StatusCode())
+		}
+	})
 }
 
 // TestUpdatePlugin_RejectsCustomPathWhenAuthBypassed verifies the matching guard on

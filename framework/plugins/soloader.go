@@ -4,12 +4,23 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"os"
 	"plugin"
 	"strings"
 
 	"github.com/maximhq/bifrost/core/network"
 	"github.com/maximhq/bifrost/core/schemas"
 )
+
+// AllowCustomPluginsEnvVar is the opt-in environment variable required to enable
+// loading custom native (.so) shared-object plugins. Defaults to disabled (false).
+const AllowCustomPluginsEnvVar = "BIFROST_ALLOW_CUSTOM_PLUGINS"
+
+// IsCustomPluginsAllowed reports whether custom native (.so) plugin loading has been
+// explicitly opted into via BIFROST_ALLOW_CUSTOM_PLUGINS=true.
+func IsCustomPluginsAllowed() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv(AllowCustomPluginsEnvVar)), "true")
+}
 
 // SharedObjectPluginLoader is the loader for shared object plugins. The zero value is a
 // valid loader whose plugin downloads use the default, non-allowlisted SSRF-hardened
@@ -26,18 +37,13 @@ func NewSharedObjectPluginLoader(allow *network.Allowlist) *SharedObjectPluginLo
 }
 
 func (l *SharedObjectPluginLoader) openPlugin(dp *DynamicPlugin) (*plugin.Plugin, error) {
-	// Checking if path is URL or file path
-	if strings.HasPrefix(dp.Path, "http") {
-		client := l.downloadClient
-		if client == nil {
-			client = NewPluginDownloadClient(nil) // zero-value loader: safe default
-		}
-		// Download the file
-		tempPath, err := DownloadPlugin(dp.Path, ".so", client)
-		if err != nil {
-			return nil, err
-		}
-		dp.Path = tempPath
+	if !IsCustomPluginsAllowed() {
+		return nil, fmt.Errorf("custom native (.so) plugin loading is disabled; set %s=true to opt in", AllowCustomPluginsEnvVar)
+	}
+	// Remote HTTP/HTTPS .so downloads are unconditionally disabled.
+	lowerPath := strings.ToLower(strings.TrimSpace(dp.Path))
+	if strings.HasPrefix(lowerPath, "http://") || strings.HasPrefix(lowerPath, "https://") {
+		return nil, fmt.Errorf("remote HTTP/HTTPS plugin loading is disabled; only local .so paths are supported when %s=true", AllowCustomPluginsEnvVar)
 	}
 	pluginObj, err := plugin.Open(dp.Path)
 	if err != nil {

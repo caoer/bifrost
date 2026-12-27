@@ -1675,8 +1675,7 @@ func (req *MCPClientUpdateRequest) resolvedAllowByDefault(existing bool) bool {
 // client gate below. Returns true if the request was rejected (the error
 // response has already been written); the caller should return immediately.
 func rejectPrivateMCPTargetIfAuthBypassed(ctx *fasthttp.RequestCtx, connType string, connectionString *schemas.SecretVar) bool {
-	authBypassed, _ := ctx.UserValue(schemas.BifrostContextKeyAuthBypassed).(bool)
-	if !authBypassed {
+	if isAuthenticatedLocalAdmin(ctx) {
 		return false
 	}
 	if connType != string(schemas.MCPConnectionTypeHTTP) && connType != string(schemas.MCPConnectionTypeSSE) {
@@ -1723,7 +1722,7 @@ func rejectStdioMCPClientIfAuthBypassed(ctx *fasthttp.RequestCtx, connType strin
 	if connType != string(schemas.MCPConnectionTypeSTDIO) {
 		return false
 	}
-	if bypassed, _ := ctx.UserValue(schemas.BifrostContextKeyAuthBypassed).(bool); !bypassed {
+	if isAuthenticatedLocalAdmin(ctx) {
 		return false
 	}
 	SendError(ctx, fasthttp.StatusForbidden, "Registering a stdio MCP client requires an authenticated admin session; dashboard auth is currently disabled or unconfigured. Enable dashboard authentication, or provision this client via config.json instead.")

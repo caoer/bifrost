@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"strings"
 
 	"github.com/fasthttp/router"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -281,6 +282,10 @@ func (h *PluginsHandler) createPlugin(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, 400, "Plugins creation is  not supported when configstore is disabled")
 		return
 	}
+	if !isAuthenticatedLocalAdmin(ctx) {
+		SendError(ctx, fasthttp.StatusForbidden, "Creating a plugin requires genuine admin authentication")
+		return
+	}
 	var request CreatePluginRequest
 	if err := json.Unmarshal(ctx.PostBody(), &request); err != nil {
 		logger.Error("failed to unmarshal create plugin request: %v", err)
@@ -318,14 +323,15 @@ func (h *PluginsHandler) createPlugin(ctx *fasthttp.RequestCtx) {
 	if isBuiltin && request.Path != nil {
 		request.Path = nil
 	}
-	// A custom plugin path is native code (.so) that gets dlopen()'d, running its init()
-	// in-process - that's intentional admin functionality, but only for a caller who
-	// actually authenticated, never for a request let through because dashboard auth is
-	// unconfigured/disabled. Refuse before any DB write so an unauthenticated caller can't
-	// even persist an attacker-controlled path for a later authenticated action to load.
+	// Custom native (.so) plugins require explicit opt-in and never allow remote HTTP/HTTPS URLs.
 	if !isBuiltin && request.Path != nil {
-		if bypassed, _ := ctx.UserValue(schemas.BifrostContextKeyAuthBypassed).(bool); bypassed {
-			SendError(ctx, fasthttp.StatusForbidden, "Creating a custom plugin with a path requires genuine admin authentication; dashboard auth is currently disabled or unconfigured. Enable dashboard authentication first.")
+		if !plugins.IsCustomPluginsAllowed() {
+			SendError(ctx, fasthttp.StatusForbidden, fmt.Sprintf("Custom native (.so) plugins are disabled; set %s=true to opt in", plugins.AllowCustomPluginsEnvVar))
+			return
+		}
+		lowerPath := strings.ToLower(strings.TrimSpace(*request.Path))
+		if strings.HasPrefix(lowerPath, "http://") || strings.HasPrefix(lowerPath, "https://") {
+			SendError(ctx, fasthttp.StatusForbidden, "Remote HTTP/HTTPS plugin paths are disabled")
 			return
 		}
 	}
@@ -382,6 +388,10 @@ func (h *PluginsHandler) updatePlugin(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, 400, "Plugins update is not supported when configstore is disabled")
 		return
 	}
+	if !isAuthenticatedLocalAdmin(ctx) {
+		SendError(ctx, fasthttp.StatusForbidden, "Updating a plugin requires genuine admin authentication")
+		return
+	}
 	// Safely validate the "name" parameter
 	nameValue := ctx.UserValue("name")
 	if nameValue == nil {
@@ -401,32 +411,6 @@ func (h *PluginsHandler) updatePlugin(ctx *fasthttp.RequestCtx) {
 		logger.Warn("empty 'name' parameter provided in update plugin request")
 		SendError(ctx, 400, "Empty 'name' parameter not allowed")
 		return
-	}
-	var plugin *configstoreTables.TablePlugin
-	var err error
-	// Fetch the existing plugin to enable config merging below.
-	var existingPlugin *configstoreTables.TablePlugin
-	existingPlugin, err = h.configStore.GetPlugin(ctx, name)
-	if err != nil {
-		// If doesn't exist, create it
-		if errors.Is(err, configstore.ErrNotFound) {
-			plugin = &configstoreTables.TablePlugin{
-				Name:     name,
-				Enabled:  false,
-				Config:   map[string]any{},
-				Path:     nil,
-				IsCustom: false,
-			}
-			if err := h.configStore.CreatePlugin(ctx, plugin); err != nil {
-				logger.Error("failed to create plugin: %v", err)
-				SendError(ctx, 500, "Failed to create plugin")
-				return
-			}
-		} else {
-			logger.Error("failed to get plugin: %v", err)
-			SendError(ctx, 500, "Failed to update plugin")
-			return
-		}
 	}
 
 	// Unmarshalling the request body
@@ -456,12 +440,43 @@ func (h *PluginsHandler) updatePlugin(ctx *fasthttp.RequestCtx) {
 	if isBuiltin && request.Path != nil {
 		request.Path = nil
 	}
-	// See the matching check in createPlugin: a custom plugin path is native code that
-	// gets dlopen()'d in-process, so setting or changing one requires genuine
-	// authentication even while the rest of the management API stays open.
+	// Custom native (.so) plugins require explicit opt-in and never allow remote HTTP/HTTPS URLs.
+	// Checked before any DB write so rejected requests never persist a row.
 	if !isBuiltin && request.Path != nil {
-		if bypassed, _ := ctx.UserValue(schemas.BifrostContextKeyAuthBypassed).(bool); bypassed {
-			SendError(ctx, fasthttp.StatusForbidden, "Setting a custom plugin path requires genuine admin authentication; dashboard auth is currently disabled or unconfigured. Enable dashboard authentication first.")
+		if !plugins.IsCustomPluginsAllowed() {
+			SendError(ctx, fasthttp.StatusForbidden, fmt.Sprintf("Custom native (.so) plugins are disabled; set %s=true to opt in", plugins.AllowCustomPluginsEnvVar))
+			return
+		}
+		lowerPath := strings.ToLower(strings.TrimSpace(*request.Path))
+		if strings.HasPrefix(lowerPath, "http://") || strings.HasPrefix(lowerPath, "https://") {
+			SendError(ctx, fasthttp.StatusForbidden, "Remote HTTP/HTTPS plugin paths are disabled")
+			return
+		}
+	}
+
+	var plugin *configstoreTables.TablePlugin
+	var err error
+	// Fetch the existing plugin to enable config merging below.
+	var existingPlugin *configstoreTables.TablePlugin
+	existingPlugin, err = h.configStore.GetPlugin(ctx, name)
+	if err != nil {
+		// If doesn't exist, create it
+		if errors.Is(err, configstore.ErrNotFound) {
+			plugin = &configstoreTables.TablePlugin{
+				Name:     name,
+				Enabled:  false,
+				Config:   map[string]any{},
+				Path:     nil,
+				IsCustom: false,
+			}
+			if err := h.configStore.CreatePlugin(ctx, plugin); err != nil {
+				logger.Error("failed to create plugin: %v", err)
+				SendError(ctx, 500, "Failed to create plugin")
+				return
+			}
+		} else {
+			logger.Error("failed to get plugin: %v", err)
+			SendError(ctx, 500, "Failed to update plugin")
 			return
 		}
 	}
@@ -537,6 +552,10 @@ func (h *PluginsHandler) updatePlugin(ctx *fasthttp.RequestCtx) {
 func (h *PluginsHandler) deletePlugin(ctx *fasthttp.RequestCtx) {
 	if h.configStore == nil {
 		SendError(ctx, 400, "Plugins deletion is not supported when configstore is disabled")
+		return
+	}
+	if !isAuthenticatedLocalAdmin(ctx) {
+		SendError(ctx, fasthttp.StatusForbidden, "Deleting a plugin requires genuine admin authentication")
 		return
 	}
 	// Safely validate the "name" parameter

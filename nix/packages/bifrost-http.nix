@@ -65,7 +65,7 @@ buildGoModule {
   # or plugins/: the local replaces above vendor those modules' packages —
   # //go:embed files included — into the fixed-output vendor tree. The build
   # log prints the new value ("got: sha256-…").
-  vendorHash = "sha256-pc6+R8LpzkeWuJka3cSPrqJ+4jNGyiHc2bwctA7JGHg=";
+  vendorHash = "sha256-K5W+WBcLnka0jX24Y7Ur8ZHCgepHlwspJl4Nglm7Acs=";
 
   doCheck = false;
 
