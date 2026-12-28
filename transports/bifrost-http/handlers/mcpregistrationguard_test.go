@@ -31,13 +31,27 @@ func TestRejectStdioMCPClientIfAuthBypassed_UnauthenticatedRejected(t *testing.T
 
 // TestRejectStdioMCPClientIfAuthBypassed_AuthenticatedAllowed proves stdio
 // registration stays available to a genuinely authenticated admin - the gate
-// is on the credential check, not on the capability.
+// requires positive admin auth (IsLocalAdminContextKey=true and !AuthBypassed).
 func TestRejectStdioMCPClientIfAuthBypassed_AuthenticatedAllowed(t *testing.T) {
 	ctx := &fasthttp.RequestCtx{}
-	// AuthBypassed intentionally left unset, as it is for an authenticated request.
+	ctx.SetUserValue(schemas.IsLocalAdminContextKey, true)
 
 	if rejectStdioMCPClientIfAuthBypassed(ctx, string(schemas.MCPConnectionTypeSTDIO)) {
 		t.Fatal("expected an authenticated admin's stdio registration to be allowed")
+	}
+}
+
+// TestRejectStdioMCPClientIfAuthBypassed_ShouldSkipBypassRejected proves a caller
+// with neither IsLocalAdminContextKey nor AuthBypassed (the posture produced by a
+// whitelisted shouldSkip route) is still rejected.
+func TestRejectStdioMCPClientIfAuthBypassed_ShouldSkipBypassRejected(t *testing.T) {
+	ctx := &fasthttp.RequestCtx{}
+
+	if !rejectStdioMCPClientIfAuthBypassed(ctx, string(schemas.MCPConnectionTypeSTDIO)) {
+		t.Fatal("expected unauthenticated/shouldSkip stdio registration to be rejected")
+	}
+	if ctx.Response.StatusCode() != fasthttp.StatusForbidden {
+		t.Errorf("expected status %d, got %d", fasthttp.StatusForbidden, ctx.Response.StatusCode())
 	}
 }
 
@@ -90,12 +104,27 @@ func TestRejectPrivateMCPTargetIfAuthBypassed_UnauthenticatedLinkLocalRejected(t
 // flow, only the unauthenticated one.
 func TestRejectPrivateMCPTargetIfAuthBypassed_AuthenticatedLoopbackAllowed(t *testing.T) {
 	ctx := &fasthttp.RequestCtx{}
-	// AuthBypassed intentionally left unset, as it is for an authenticated request.
+	ctx.SetUserValue(schemas.IsLocalAdminContextKey, true)
 
 	rejected := rejectPrivateMCPTargetIfAuthBypassed(ctx, string(schemas.MCPConnectionTypeHTTP), schemas.NewSecretVar("http://127.0.0.1:3001/mcp"))
 
 	if rejected {
 		t.Fatal("expected an authenticated caller's loopback target to be allowed")
+	}
+}
+
+// TestRejectPrivateMCPTargetIfAuthBypassed_ShouldSkipBypassRejected proves a caller
+// lacking IsLocalAdminContextKey (e.g. via shouldSkip) is refused private targets.
+func TestRejectPrivateMCPTargetIfAuthBypassed_ShouldSkipBypassRejected(t *testing.T) {
+	ctx := &fasthttp.RequestCtx{}
+
+	rejected := rejectPrivateMCPTargetIfAuthBypassed(ctx, string(schemas.MCPConnectionTypeHTTP), schemas.NewSecretVar("http://127.0.0.1:8080/health"))
+
+	if !rejected {
+		t.Fatal("expected unauthenticated/shouldSkip loopback target to be rejected")
+	}
+	if ctx.Response.StatusCode() != fasthttp.StatusForbidden {
+		t.Errorf("expected status %d, got %d", fasthttp.StatusForbidden, ctx.Response.StatusCode())
 	}
 }
 

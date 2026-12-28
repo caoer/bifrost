@@ -1447,11 +1447,9 @@ func TestAuthMiddleware_WhitelistedRoutes(t *testing.T) {
 	}
 }
 
-// TestAuthMiddleware_APIMiddleware_DevPrefixDoesNotMatchDevices guards against the
-// prefix-matching bug where the "/api/dev" whitelist prefix (intended for the dev pprof
-// routes under "/api/dev/pprof") also matched "/api/devices", silently bypassing auth on
-// the edge-control devices route. With the trailing-slash fix, "/api/dev/pprof" must still
-// bypass auth while "/api/devices" must NOT.
+// TestAuthMiddleware_APIMiddleware_DevPrefixDoesNotMatchDevices verifies that
+// /api/dev/* and /api/devices both require admin authentication (no unauthenticated
+// whitelist bypass for dev pprof or devices).
 func TestAuthMiddleware_APIMiddleware_DevPrefixDoesNotMatchDevices(t *testing.T) {
 	SetLogger(&mockLogger{})
 
@@ -1467,8 +1465,8 @@ func TestAuthMiddleware_APIMiddleware_DevPrefixDoesNotMatchDevices(t *testing.T)
 		uri            string
 		wantNextCalled bool // true => route is whitelisted (auth bypassed)
 	}{
-		{name: "dev pprof is whitelisted", uri: "/api/dev/pprof", wantNextCalled: true},
-		{name: "dev pprof subpath is whitelisted", uri: "/api/dev/pprof/goroutines", wantNextCalled: true},
+		{name: "dev pprof requires auth", uri: "/api/dev/pprof", wantNextCalled: false},
+		{name: "dev pprof subpath requires auth", uri: "/api/dev/pprof/goroutines", wantNextCalled: false},
 		{name: "devices is NOT whitelisted", uri: "/api/devices?limit=25&offset=0", wantNextCalled: false},
 	}
 
@@ -1488,6 +1486,208 @@ func TestAuthMiddleware_APIMiddleware_DevPrefixDoesNotMatchDevices(t *testing.T)
 			// A non-whitelisted route with no credentials must be rejected, not passed through.
 			if !tc.wantNextCalled && ctx.Response.StatusCode() != fasthttp.StatusUnauthorized {
 				t.Fatalf("route %q: expected 401 for unauthenticated non-whitelisted route, got %d", tc.uri, ctx.Response.StatusCode())
+			}
+		})
+	}
+}
+
+// TestAuthMiddleware_APIMiddleware_BlocksPathTraversalBypass exercises a real
+// fasthttp/router (SaveMatchedRoutePath=true) to verify that percent-encoded and
+// literal path-traversal payloads targeting /api/plugins/{name} and
+// /api/providers/{provider} cannot smuggle into whitelisted routes (such as
+// /api/dev/pprof or /api/session/is-auth-enabled) and always return 401 Unauthorized.
+func TestAuthMiddleware_APIMiddleware_BlocksPathTraversalBypass(t *testing.T) {
+	SetLogger(&mockLogger{})
+
+	am := &AuthMiddleware{}
+	am.UpdateAuthConfig(&configstore.AuthConfig{
+		AdminUserName: schemas.NewSecretVar("admin"),
+		AdminPassword: schemas.NewSecretVar("hashedpassword"),
+		IsEnabled:     true,
+	})
+
+	// Simulate PrepareCommonMiddlewares copying router.MatchedRoutePathParam into
+	// schemas.BifrostContextKeyHTTPRoute and deleting the router key, just like server.go.
+	copyRouteMiddleware := func(next fasthttp.RequestHandler) fasthttp.RequestHandler {
+		return func(ctx *fasthttp.RequestCtx) {
+			if route, ok := ctx.UserValue(router.MatchedRoutePathParam).(string); ok && route != "" {
+				ctx.SetUserValue(string(schemas.BifrostContextKeyHTTPRoute), route)
+				ctx.RemoveUserValue(router.MatchedRoutePathParam)
+			}
+			next(ctx)
+		}
+	}
+
+	buildRouter := func(withCopyMiddleware bool) (*router.Router, *bool, *bool) {
+		r := router.New()
+		r.SaveMatchedRoutePath = true
+
+		var handlerCalled bool
+		var gotLocalAdmin bool
+		middlewares := []schemas.BifrostHTTPMiddleware{}
+		if withCopyMiddleware {
+			middlewares = append(middlewares, copyRouteMiddleware)
+		}
+		middlewares = append(middlewares, am.APIMiddleware())
+
+		leaf := func(ctx *fasthttp.RequestCtx) {
+			handlerCalled = true
+			gotLocalAdmin, _ = ctx.UserValue(schemas.IsLocalAdminContextKey).(bool)
+			ctx.SetStatusCode(fasthttp.StatusOK)
+		}
+
+		r.PUT("/api/plugins/{name}", lib.ChainMiddlewares(leaf, middlewares...))
+		r.GET("/api/providers/{provider}", lib.ChainMiddlewares(leaf, middlewares...))
+		r.PUT("/api/providers/{provider}", lib.ChainMiddlewares(leaf, middlewares...))
+		r.GET("/api/session/is-auth-enabled", lib.ChainMiddlewares(leaf, middlewares...))
+		r.GET("/api/dev/pprof", lib.ChainMiddlewares(leaf, middlewares...))
+		r.GET("/api/dev/pprof/goroutines", lib.ChainMiddlewares(leaf, middlewares...))
+		return r, &handlerCalled, &gotLocalAdmin
+	}
+
+	attackCases := []struct {
+		name   string
+		method string
+		uri    string
+	}{
+		{
+			name:   "plugins encoded traversal to dev pprof (uppercase %2F)",
+			method: fasthttp.MethodPut,
+			uri:    "/api/plugins/..%2F..%2Fapi%2Fdev%2Fpprof",
+		},
+		{
+			name:   "plugins encoded traversal to dev pprof (lowercase %2f)",
+			method: fasthttp.MethodPut,
+			uri:    "/api/plugins/..%2f..%2fapi%2fdev%2fpprof",
+		},
+		{
+			name:   "plugins encoded traversal to is-auth-enabled",
+			method: fasthttp.MethodPut,
+			uri:    "/api/plugins/..%2F..%2Fapi%2Fsession%2Fis-auth-enabled",
+		},
+		{
+			name:   "plugins literal traversal to is-auth-enabled",
+			method: fasthttp.MethodPut,
+			uri:    "/api/plugins/../../api/session/is-auth-enabled",
+		},
+		{
+			name:   "providers GET encoded traversal to is-auth-enabled",
+			method: fasthttp.MethodGet,
+			uri:    "/api/providers/..%2F..%2Fapi%2Fsession%2Fis-auth-enabled",
+		},
+		{
+			name:   "providers PUT encoded traversal to is-auth-enabled",
+			method: fasthttp.MethodPut,
+			uri:    "/api/providers/..%2F..%2Fapi%2Fsession%2Fis-auth-enabled",
+		},
+		{
+			name:   "providers GET literal traversal to is-auth-enabled",
+			method: fasthttp.MethodGet,
+			uri:    "/api/providers/../../api/session/is-auth-enabled",
+		},
+		{
+			name:   "plugins encoded dot-dot (%2e%2e%2f) traversal to is-auth-enabled",
+			method: fasthttp.MethodPut,
+			uri:    "/api/plugins/%2e%2e%2f%2e%2e%2fapi%2fsession%2fis-auth-enabled",
+		},
+		{
+			name:   "plugins encoded backslash (%5C) traversal to is-auth-enabled",
+			method: fasthttp.MethodPut,
+			uri:    "/api/plugins/..%5C..%5Capi%5Csession%5Cis-auth-enabled",
+		},
+		{
+			name:   "direct dev pprof requires admin auth",
+			method: fasthttp.MethodGet,
+			uri:    "/api/dev/pprof",
+		},
+		{
+			name:   "direct dev pprof goroutines requires admin auth",
+			method: fasthttp.MethodGet,
+			uri:    "/api/dev/pprof/goroutines",
+		},
+	}
+
+	for _, withCopy := range []bool{false, true} {
+		mode := "router-param"
+		if withCopy {
+			mode = "copied-http-route"
+		}
+		for _, tc := range attackCases {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				r, handlerCalled, _ := buildRouter(withCopy)
+				ctx := &fasthttp.RequestCtx{}
+				ctx.Request.Header.SetMethod(tc.method)
+				ctx.Request.SetRequestURI(tc.uri)
+
+				r.Handler(ctx)
+
+				if *handlerCalled {
+					t.Fatalf("attack %s %q bypassed auth and reached handler", tc.method, tc.uri)
+				}
+				// Router either rejects with 401 (auth middleware) or 404/405 if literal '..' didn't match;
+				// for all percent-encoded paths that match /api/plugins/{name} or /api/providers/{provider},
+				// auth middleware MUST return 401 Unauthorized.
+				if strings.Contains(tc.uri, "%") || strings.HasPrefix(tc.uri, "/api/dev/") {
+					if ctx.Response.StatusCode() != fasthttp.StatusUnauthorized {
+						t.Fatalf("attack %s %q: expected 401, got %d (%s)", tc.method, tc.uri, ctx.Response.StatusCode(), ctx.Response.Body())
+					}
+				} else if ctx.Response.StatusCode() == fasthttp.StatusOK {
+					t.Fatalf("attack %s %q unexpectedly returned 200", tc.method, tc.uri)
+				}
+			})
+		}
+
+		// Verify direct middleware invocation with literal traversal also returns 401.
+		t.Run(mode+"/direct-middleware-literal-traversal", func(t *testing.T) {
+			for _, uri := range []string{
+				"/api/plugins/../../api/session/is-auth-enabled",
+				"/api/providers/../../api/session/is-auth-enabled",
+				"/api/plugins/..%2F..%2Fapi%2Fdev%2Fpprof",
+				"/api/plugins/..%2F..%2Fapi%2Fsession%2Fis-auth-enabled",
+				"/api/providers/..%2F..%2Fapi%2Fsession%2Fis-auth-enabled",
+			} {
+				ctx := &fasthttp.RequestCtx{}
+				ctx.Request.SetRequestURI(uri)
+				nextCalled := false
+				am.APIMiddleware()(func(_ *fasthttp.RequestCtx) { nextCalled = true })(ctx)
+				if nextCalled || ctx.Response.StatusCode() != fasthttp.StatusUnauthorized {
+					t.Fatalf("direct middleware %q: nextCalled=%v status=%d, want false/401", uri, nextCalled, ctx.Response.StatusCode())
+				}
+			}
+		})
+
+		// Verify route template mismatch blocks auth skip even if URI looks whitelisted.
+		t.Run(mode+"/matched-route-template-mismatch", func(t *testing.T) {
+			for _, tpl := range []string{"/api/plugins/{name}", "/api/providers/{provider}"} {
+				ctx := &fasthttp.RequestCtx{}
+				ctx.Request.SetRequestURI("/api/session/is-auth-enabled")
+				if withCopy {
+					ctx.SetUserValue(string(schemas.BifrostContextKeyHTTPRoute), tpl)
+				} else {
+					ctx.SetUserValue(router.MatchedRoutePathParam, tpl)
+				}
+				nextCalled := false
+				am.APIMiddleware()(func(_ *fasthttp.RequestCtx) { nextCalled = true })(ctx)
+				if nextCalled || ctx.Response.StatusCode() != fasthttp.StatusUnauthorized {
+					t.Fatalf("route template %q with whitelisted URI: nextCalled=%v status=%d, want false/401", tpl, nextCalled, ctx.Response.StatusCode())
+				}
+			}
+		})
+
+		// Verify legitimate whitelisted route still works and does NOT grant admin privilege.
+		t.Run(mode+"/legitimate-is-auth-enabled-allowed-without-admin", func(t *testing.T) {
+			r, handlerCalled, gotLocalAdmin := buildRouter(withCopy)
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.SetMethod(fasthttp.MethodGet)
+			ctx.Request.SetRequestURI("/api/session/is-auth-enabled")
+
+			r.Handler(ctx)
+
+			if !*handlerCalled || ctx.Response.StatusCode() != fasthttp.StatusOK {
+				t.Fatalf("legitimate /api/session/is-auth-enabled failed: called=%v status=%d", *handlerCalled, ctx.Response.StatusCode())
+			}
+			if *gotLocalAdmin {
+				t.Fatal("whitelisted route must never grant IsLocalAdminContextKey")
 			}
 		})
 	}

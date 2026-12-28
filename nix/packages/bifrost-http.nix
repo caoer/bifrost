@@ -13,6 +13,19 @@ let
     go = pkgs.go_1_27 or pkgs.go;
   };
 
+  # Local replace for framework so our patched framework/plugins/soloader.go
+  # (custom .so plugin opt-in + remote download disable) is compiled in instead
+  # of the upstream module version pinned in transports/go.mod.
+  frameworkLocalReplace = ''
+    if [ -f transports/go.mod ]; then
+      cat >> transports/go.mod <<'EOF'
+
+    replace github.com/maximhq/bifrost/framework => ../framework
+    EOF
+      cat framework/go.sum >> transports/go.sum
+      sort -u -o transports/go.sum transports/go.sum
+    fi
+  '';
 in
 buildGoModule {
   pname = "bifrost-http";
@@ -21,13 +34,16 @@ buildGoModule {
 
   modRoot = "transports";
   subPackages = [ "bifrost-http" ];
-  # transports builds against the core/, framework/ and plugins/ module
-  # versions its go.mod pins, the same build the release image makes
-  # (transports/Dockerfile: go mod download, GOWORK=off). The hash moves only
-  # with transports/go.sum.
-  vendorHash = "sha256-izOyG5/oFzz34L6lHJMsKgxkXtubFNYNgE2CLvrcO1g=";
+  # Moves on transports/go.sum or framework/ changes (due to frameworkLocalReplace).
+  vendorHash = "sha256-BO4LTnfwEHOvczjG3Et2BfcmFYnq8FfnZcbzir/rV8g=";
 
   doCheck = false;
+
+  overrideModAttrs = final: prev: {
+    postPatch = (prev.postPatch or "") + frameworkLocalReplace;
+  };
+
+  postPatch = frameworkLocalReplace;
 
   env = {
     CGO_ENABLED = "1";

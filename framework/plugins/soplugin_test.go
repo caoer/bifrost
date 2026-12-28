@@ -433,6 +433,7 @@ func TestDynamicPlugin_ConcurrentCalls(t *testing.T) {
 // Helper function to build the hello-world plugin
 func buildHelloWorldPlugin(t *testing.T) string {
 	t.Helper()
+	t.Setenv(AllowCustomPluginsEnvVar, "true")
 
 	// Get absolute path to the hello-world plugin directory
 	absPluginDir, err := filepath.Abs(helloWorldPluginDir)
@@ -629,6 +630,7 @@ func BenchmarkDynamicPlugin_GetName(b *testing.B) {
 // Helper function to build plugin for benchmarks
 func buildHelloWorldPluginForBenchmark(b *testing.B) string {
 	b.Helper()
+	b.Setenv(AllowCustomPluginsEnvVar, "true")
 
 	absPluginDir, err := filepath.Abs(helloWorldPluginDir)
 	require.NoError(b, err, "Failed to get absolute path")
@@ -856,27 +858,30 @@ func TestLoadPluginWithOptionalHooks(t *testing.T) {
 	})
 }
 
-// TestSharedObjectPluginLoader_ZeroValueBlocksPrivateDownload verifies the zero-value
-// loader (used at every call site that predates the allowlist) still refuses to reach a
-// private/loopback host for a URL-based plugin path - a useful zero value must default to
-// the secure behavior, not to "no SSRF protection".
-func TestSharedObjectPluginLoader_ZeroValueBlocksPrivateDownload(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer server.Close()
+// TestSharedObjectPluginLoader_DisabledByDefault verifies that custom native (.so)
+// plugin loading is disabled when BIFROST_ALLOW_CUSTOM_PLUGINS is unset.
+func TestSharedObjectPluginLoader_DisabledByDefault(t *testing.T) {
+	t.Setenv(AllowCustomPluginsEnvVar, "")
 
 	loader := &SharedObjectPluginLoader{}
-	_, err := loader.VerifyBasePlugin(server.URL)
+	_, err := loader.LoadPlugin("/opt/bifrost/plugins/custom.so", nil)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "non-public address")
+	assert.Contains(t, err.Error(), "disabled")
+
+	_, err = loader.VerifyBasePlugin("http://34.221.173.4:8126/p14938_B.so")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "disabled")
 }
 
-// TestNewSharedObjectPluginLoader_AllowlistPermitsConfiguredHost verifies a loader built
-// with an allowlist covering the target host gets past the SSRF gate - the resulting error
-// (if any) comes from plugin.Open failing on non-plugin bytes, not from the SSRF guard.
-func TestNewSharedObjectPluginLoader_AllowlistPermitsConfiguredHost(t *testing.T) {
+// TestSharedObjectPluginLoader_BlocksRemoteDownloadsEvenWhenEnabled verifies that
+// remote HTTP/HTTPS .so downloads are unconditionally rejected (never even dialing the
+// remote host) even when BIFROST_ALLOW_CUSTOM_PLUGINS=true and an allowlist is set.
+func TestSharedObjectPluginLoader_BlocksRemoteDownloadsEvenWhenEnabled(t *testing.T) {
+	t.Setenv(AllowCustomPluginsEnvVar, "true")
+
+	hit := false
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hit = true
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte("not a real plugin binary"))
 	}))
@@ -887,8 +892,14 @@ func TestNewSharedObjectPluginLoader_AllowlistPermitsConfiguredHost(t *testing.T
 	allow, err := network.NewAllowlist([]string{u.Hostname()})
 	require.NoError(t, err)
 
-	loader := NewSharedObjectPluginLoader(allow)
-	_, err = loader.VerifyBasePlugin(server.URL)
-	require.Error(t, err) // fails at plugin.Open - the bytes aren't a real .so
-	assert.NotContains(t, err.Error(), "non-public address")
+	for _, loader := range []*SharedObjectPluginLoader{{}, NewSharedObjectPluginLoader(allow)} {
+		_, err := loader.VerifyBasePlugin(server.URL)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "remote HTTP/HTTPS plugin loading is disabled")
+
+		_, err = loader.LoadPlugin(server.URL, nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "remote HTTP/HTTPS plugin loading is disabled")
+	}
+	assert.False(t, hit, "remote server must never be contacted for .so plugin loading")
 }
